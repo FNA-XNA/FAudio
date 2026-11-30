@@ -56,11 +56,16 @@ static CRITICAL_SECTION faudio_cs = { NULL, -1, 0, 0, 0, 0 };
 static IMMDeviceEnumerator *device_enumerator;
 static HRESULT init_hr;
 
+#ifndef LOAD_LIBRARY_SEARCH_SYSTEM32
+#define LOAD_LIBRARY_SEARCH_SYSTEM32 0x00000800
+#endif
+
 struct FAudioWin32PlatformData
 {
 	IAudioClient *client;
 	HANDLE audioThread;
 	HANDLE stopEvent;
+	HMODULE avrt;
 };
 
 struct FAudioAudioClientThreadArgs
@@ -70,6 +75,8 @@ struct FAudioAudioClientThreadArgs
 	HANDLE events[2];
 	FAudio *audio;
 	UINT updateSize;
+	HANDLE (WINAPI *pAvSetMmThreadCharacteristicsW)(LPCWSTR, LPDWORD);
+	BOOL (WINAPI *pAvRevertMmThreadCharacteristics)(HANDLE);
 };
 
 void FAudio_Log(char const *msg)
@@ -163,10 +170,21 @@ static DWORD WINAPI FAudio_AudioClientThread(void *user)
 {
 	struct FAudioAudioClientThreadArgs *args = user;
 	IAudioRenderClient *render_client;
+	HANDLE mmcss_task = NULL;
 	HRESULT hr = S_OK;
 	UINT frames, padding = 0;
 
 	FAudio_set_thread_name(__func__);
+
+	if (args->pAvSetMmThreadCharacteristicsW && args->pAvRevertMmThreadCharacteristics)
+	{
+		DWORD task_index = 0;
+		mmcss_task = args->pAvSetMmThreadCharacteristicsW(L"Pro Audio", &task_index);
+	}
+	if (!mmcss_task)
+	{
+		FAudio_PlatformThreadPriority(FAUDIO_THREAD_PRIORITY_HIGH);
+	}
 
 	hr = IAudioClient_GetService(
 		args->client,
@@ -200,6 +218,11 @@ static DWORD WINAPI FAudio_AudioClientThread(void *user)
 
 	hr = IAudioClient_Stop(args->client);
 	FAudio_assert(!FAILED(hr) && "Failed to stop IAudioClient!");
+
+	if (mmcss_task)
+	{
+		args->pAvRevertMmThreadCharacteristics(mmcss_task);
+	}
 
 	IAudioRenderClient_Release(render_client);
 	FAudio_free(args);
@@ -459,6 +482,27 @@ void FAudio_PlatformInit(
 	args->events[0] = audioEvent;
 	args->events[1] = data->stopEvent;
 	args->audio = audio;
+	args->pAvSetMmThreadCharacteristicsW = NULL;
+	args->pAvRevertMmThreadCharacteristics = NULL;
+	data->avrt = LoadLibraryExA("avrt.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+	if (!data->avrt && GetLastError() == ERROR_INVALID_PARAMETER)
+	{
+		data->avrt = LoadLibraryA("avrt.dll");
+	}
+	if (data->avrt)
+	{
+		args->pAvSetMmThreadCharacteristicsW =
+			(HANDLE (WINAPI *)(LPCWSTR, LPDWORD)) GetProcAddress(data->avrt, "AvSetMmThreadCharacteristicsW");
+		args->pAvRevertMmThreadCharacteristics =
+			(BOOL (WINAPI *)(HANDLE)) GetProcAddress(data->avrt, "AvRevertMmThreadCharacteristics");
+		if (!args->pAvSetMmThreadCharacteristicsW || !args->pAvRevertMmThreadCharacteristics)
+		{
+			args->pAvSetMmThreadCharacteristicsW = NULL;
+			args->pAvRevertMmThreadCharacteristics = NULL;
+			FreeLibrary(data->avrt);
+			data->avrt = NULL;
+		}
+	}
 	if (flags & FAUDIO_1024_QUANTUM) args->updateSize = (UINT)(args->format.Format.nSamplesPerSec / (1000.0 / (64.0 / 3.0)));
 	else args->updateSize = args->format.Format.nSamplesPerSec / 100;
 
@@ -477,6 +521,7 @@ void FAudio_PlatformQuit(void* platformDevice)
 	SetEvent(data->stopEvent);
 	WaitForSingleObject(data->audioThread, INFINITE);
 	if (data->client) IAudioClient_Release(data->client);
+	if (data->avrt) FreeLibrary(data->avrt);
 	if (kernelbase)
 	{
 		my_SetThreadDescription = NULL;
@@ -754,7 +799,21 @@ void FAudio_PlatformWaitThread(FAudioThread thread, int32_t *retval)
 
 void FAudio_PlatformThreadPriority(FAudioThreadPriority priority)
 {
-	/* FIXME */
+	int win32_priority;
+	switch (priority)
+	{
+		case FAUDIO_THREAD_PRIORITY_LOW:
+			win32_priority = THREAD_PRIORITY_LOWEST;
+			break;
+		case FAUDIO_THREAD_PRIORITY_HIGH:
+			win32_priority = THREAD_PRIORITY_HIGHEST;
+			break;
+		case FAUDIO_THREAD_PRIORITY_NORMAL:
+		default:
+			win32_priority = THREAD_PRIORITY_NORMAL;
+			break;
+	}
+	SetThreadPriority(GetCurrentThread(), win32_priority);
 }
 
 uint64_t FAudio_PlatformGetThreadID(void)
