@@ -60,6 +60,7 @@ struct FAudioWin32PlatformData
 {
 	IAudioClient *client;
 	HANDLE audioThread;
+	HANDLE audioEvent;
 	HANDLE stopEvent;
 };
 
@@ -77,20 +78,19 @@ void FAudio_Log(char const *msg)
 	OutputDebugStringA(msg);
 }
 
-static HMODULE kernelbase = NULL;
 static HRESULT (WINAPI *my_SetThreadDescription)(HANDLE, PCWSTR) = NULL;
 
 static void FAudio_resolve_SetThreadDescription(void)
 {
-	kernelbase = LoadLibraryA("kernelbase.dll");
-	if (!kernelbase)
+	HMODULE kernelbase;
+
+	if (my_SetThreadDescription)
 		return;
 
-	my_SetThreadDescription = (HRESULT (WINAPI *)(HANDLE, PCWSTR)) GetProcAddress(kernelbase, "SetThreadDescription");
-	if (!my_SetThreadDescription)
+	kernelbase = GetModuleHandleA("kernelbase.dll");
+	if (kernelbase)
 	{
-		FreeLibrary(kernelbase);
-		kernelbase = NULL;
+		my_SetThreadDescription = (HRESULT (WINAPI *)(HANDLE, PCWSTR)) GetProcAddress(kernelbase, "SetThreadDescription");
 	}
 }
 
@@ -398,6 +398,7 @@ void FAudio_PlatformInit(
 
 	audioEvent = CreateEventW(NULL, FALSE, FALSE, NULL);
 	FAudio_assert(!!audioEvent && "Failed to create FAudio thread buffer event!");
+	data->audioEvent = audioEvent;
 
 	data->stopEvent = CreateEventW(NULL, FALSE, FALSE, NULL);
 	FAudio_assert(!!data->stopEvent && "Failed to create FAudio thread stop event!");
@@ -462,10 +463,15 @@ void FAudio_PlatformInit(
 	if (flags & FAUDIO_1024_QUANTUM) args->updateSize = (UINT)(args->format.Format.nSamplesPerSec / (1000.0 / (64.0 / 3.0)));
 	else args->updateSize = args->format.Format.nSamplesPerSec / 100;
 
+	*updateSize = args->updateSize;
+
 	data->audioThread = CreateThread(NULL, 0, &FAudio_AudioClientThread, args, 0, NULL);
+	if (!data->audioThread)
+	{
+		FAudio_free(args);
+	}
 	FAudio_assert(!!data->audioThread && "Failed to create audio client thread!");
 
-	*updateSize = args->updateSize;
 	*platformDevice = data;
 	return;
 }
@@ -473,16 +479,18 @@ void FAudio_PlatformInit(
 void FAudio_PlatformQuit(void* platformDevice)
 {
 	struct FAudioWin32PlatformData *data = platformDevice;
+	if (!data) return;
 
-	SetEvent(data->stopEvent);
-	WaitForSingleObject(data->audioThread, INFINITE);
-	if (data->client) IAudioClient_Release(data->client);
-	if (kernelbase)
+	if (data->stopEvent) SetEvent(data->stopEvent);
+	if (data->audioThread)
 	{
-		my_SetThreadDescription = NULL;
-		FreeLibrary(kernelbase);
-		kernelbase = NULL;
+		WaitForSingleObject(data->audioThread, INFINITE);
+		CloseHandle(data->audioThread);
 	}
+	if (data->client) IAudioClient_Release(data->client);
+	if (data->audioEvent) CloseHandle(data->audioEvent);
+	if (data->stopEvent) CloseHandle(data->stopEvent);
+	FAudio_free(data);
 	FAudio_PlatformRelease();
 }
 
@@ -509,7 +517,7 @@ void FAudio_PlatformAddRef()
 void FAudio_PlatformRelease()
 {
 	EnterCriticalSection(&faudio_cs);
-	if (!IMMDeviceEnumerator_Release(device_enumerator))
+	if (device_enumerator && !IMMDeviceEnumerator_Release(device_enumerator))
 	{
 		device_enumerator = NULL;
 		if (SUCCEEDED(init_hr)) CoUninitialize();
@@ -578,7 +586,10 @@ uint32_t FAudio_PlatformGetDeviceDetails(
 	}
 
 	if (FAILED(hr = FAudio_OpenDevice(index, &device)))
+	{
+		FAudio_PlatformRelease();
 		return hr;
+	}
 
 	if (index == 0)
 	{
@@ -593,12 +604,14 @@ uint32_t FAudio_PlatformGetDeviceDetails(
 	if (FAILED(hr = IMMDevice_OpenPropertyStore(device, STGM_READ, &properties)))
 	{
 		IMMDevice_Release(device);
+		FAudio_PlatformRelease();
 		return hr;
 	}
 	if (FAILED(hr = IPropertyStore_GetValue(properties, (PROPERTYKEY *)&DEVPKEY_Device_FriendlyName, &deviceName)))
 	{
 		IPropertyStore_Release(properties);
 		IMMDevice_Release(device);
+		FAudio_PlatformRelease();
 		return hr;
 	}
 	lstrcpynW((LPWSTR)details->DisplayName, deviceName.pwszVal, ARRAYSIZE(details->DisplayName) - 1);
@@ -609,6 +622,7 @@ uint32_t FAudio_PlatformGetDeviceDetails(
 	if (FAILED(hr = IMMDevice_GetId(device, &str)))
 	{
 		IMMDevice_Release(device);
+		FAudio_PlatformRelease();
 		return hr;
 	}
 	lstrcpynW((LPWSTR)details->DeviceID, str, ARRAYSIZE(details->DeviceID) - 1);
@@ -617,6 +631,7 @@ uint32_t FAudio_PlatformGetDeviceDetails(
 	if (FAILED(hr = IMMDevice_Activate(device, &IID_IAudioClient, CLSCTX_ALL, NULL, (void **)&client)))
 	{
 		IMMDevice_Release(device);
+		FAudio_PlatformRelease();
 		return hr;
 	}
 
@@ -624,6 +639,7 @@ uint32_t FAudio_PlatformGetDeviceDetails(
 	{
 		IAudioClient_Release(client);
 		IMMDevice_Release(device);
+		FAudio_PlatformRelease();
 		return hr;
 	}
 
@@ -737,19 +753,27 @@ FAudioThread FAudio_PlatformCreateThread(
 	void* data
 ) {
 	struct FAudioThreadArgs *args;
+	HANDLE thread;
 
 	if (!(args = FAudio_malloc(sizeof(*args)))) return NULL;
 	args->func = func;
 	args->name = name;
 	args->data = data;
 
-	return CreateThread(NULL, 0, &FaudioThreadWrapper, args, 0, NULL);
+	thread = CreateThread(NULL, 0, &FaudioThreadWrapper, args, 0, NULL);
+	if (!thread)
+	{
+		FAudio_free(args);
+	}
+	return thread;
 }
 
 void FAudio_PlatformWaitThread(FAudioThread thread, int32_t *retval)
 {
+	if (!thread) return;
 	WaitForSingleObject(thread, INFINITE);
 	if (retval != NULL) GetExitCodeThread(thread, (DWORD *)retval);
+	CloseHandle(thread);
 }
 
 void FAudio_PlatformThreadPriority(FAudioThreadPriority priority)
