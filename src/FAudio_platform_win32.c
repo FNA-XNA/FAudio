@@ -839,15 +839,20 @@ static size_t FAUDIOCALL FAudio_mem_read(
 	size_t count
 ) {
 	struct FAudio_mem *io = data;
-	size_t len = size * count;
+	size_t avail, items, len;
 
-	if (!data) return 0;
+	if (!data || !dst || !io->mem || size == 0 || count == 0 || io->pos < 0 || io->pos >= io->len) return 0;
 
-	while (len && len > (UINT)(io->len - io->pos)) len -= size;
+	avail = (size_t) (io->len - io->pos);
+	items = avail / size;
+	if (items == 0) return 0;
+	if (items > count) items = count;
+	len = items * size;
+
 	FAudio_memcpy(dst, io->mem + io->pos, len);
-	io->pos += len;
+	io->pos += (int64_t) len;
 
-	return len;
+	return items;
 }
 
 static int64_t FAUDIOCALL FAudio_mem_seek(
@@ -856,22 +861,37 @@ static int64_t FAUDIOCALL FAudio_mem_seek(
 	int whence
 ) {
 	struct FAudio_mem *io = data;
+	int64_t base;
 	if (!data) return -1;
 
-	if (whence == SEEK_SET)
+	if (whence == FAUDIO_SEEK_SET)
 	{
-		if (io->len > offset) io->pos = offset;
-		else io->pos = io->len;
+		base = 0;
 	}
-	if (whence == SEEK_CUR)
+	else if (whence == FAUDIO_SEEK_CUR)
 	{
-		if (io->len > io->pos + offset) io->pos += offset;
-		else io->pos = io->len;
+		base = io->pos;
 	}
-	if (whence == SEEK_END)
+	else if (whence == FAUDIO_SEEK_END)
 	{
-		if (io->len > offset) io->pos = io->len - offset;
-		else io->pos = 0;
+		base = io->len;
+	}
+	else
+	{
+		return -1;
+	}
+
+	if (offset > io->len - base)
+	{
+		io->pos = io->len;
+	}
+	else if (offset < -base)
+	{
+		io->pos = 0;
+	}
+	else
+	{
+		io->pos = base + offset;
 	}
 
 	return io->pos;
@@ -900,7 +920,7 @@ FAudioIOStream* FAudio_memopen(void *mem, int len)
 	}
 
 	data->mem = mem;
-	data->len = len;
+	data->len = (mem && len > 0) ? len : 0;
 	data->pos = 0;
 
 	io->data = data;
