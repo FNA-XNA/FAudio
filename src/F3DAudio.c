@@ -1313,7 +1313,11 @@ static inline void CalculateMatrix(
 				 */
 				if (emChAzimuth == F3DAUDIO_2PI)
 				{
-					MatrixCoefficients[curConfig->LFSpeakerIdx * pEmitter->ChannelCount + iEC] = LFEattenuation;
+					// if the destination has no LFE, we drop it, just like XAudio does.
+					if (curConfig->LFSpeakerIdx != -1)
+					{
+						MatrixCoefficients[curConfig->LFSpeakerIdx * pEmitter->ChannelCount + iEC] = LFEattenuation;
+					}
 				}
 				else
 				{
