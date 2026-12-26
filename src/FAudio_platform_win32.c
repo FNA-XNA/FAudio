@@ -60,6 +60,7 @@ struct FAudioWin32PlatformData
 {
 	IAudioClient *client;
 	HANDLE audioThread;
+	HANDLE audioEvent;
 	HANDLE stopEvent;
 };
 
@@ -354,7 +355,6 @@ void FAudio_PlatformInit(
 	REFERENCE_TIME duration;
 	IMMDevice *device = NULL;
 	HRESULT hr;
-	HANDLE audioEvent = NULL;
 	BOOL has_sse2 = IsProcessorFeaturePresent(PF_XMMI64_INSTRUCTIONS_AVAILABLE);
 #if defined(__aarch64__) || defined(_M_ARM64) || defined(__arm64ec__) || defined(_M_ARM64EC)
 	BOOL has_neon = TRUE;
@@ -396,8 +396,8 @@ void FAudio_PlatformInit(
 		);
 	}
 
-	audioEvent = CreateEventW(NULL, FALSE, FALSE, NULL);
-	FAudio_assert(!!audioEvent && "Failed to create FAudio thread buffer event!");
+	data->audioEvent = CreateEventW(NULL, FALSE, FALSE, NULL);
+	FAudio_assert(!!data->audioEvent && "Failed to create FAudio thread buffer event!");
 
 	data->stopEvent = CreateEventW(NULL, FALSE, FALSE, NULL);
 	FAudio_assert(!!data->stopEvent && "Failed to create FAudio thread stop event!");
@@ -429,7 +429,7 @@ void FAudio_PlatformInit(
 	);
 	FAudio_assert(!FAILED(hr) && "Failed to initialize audio client!");
 
-	hr = IAudioClient_SetEventHandle(data->client, audioEvent);
+	hr = IAudioClient_SetEventHandle(data->client, data->audioEvent);
 	FAudio_assert(!FAILED(hr) && "Failed to set audio client event!");
 
 	mixFormat->Format.wFormatTag = args->format.Format.wFormatTag;
@@ -456,7 +456,7 @@ void FAudio_PlatformInit(
 	}
 
 	args->client = data->client;
-	args->events[0] = audioEvent;
+	args->events[0] = data->audioEvent;
 	args->events[1] = data->stopEvent;
 	args->audio = audio;
 	if (flags & FAUDIO_1024_QUANTUM) args->updateSize = (UINT)(args->format.Format.nSamplesPerSec / (1000.0 / (64.0 / 3.0)));
@@ -477,6 +477,10 @@ void FAudio_PlatformQuit(void* platformDevice)
 	SetEvent(data->stopEvent);
 	WaitForSingleObject(data->audioThread, INFINITE);
 	if (data->client) IAudioClient_Release(data->client);
+	CloseHandle(data->audioThread);
+	CloseHandle(data->audioEvent);
+	CloseHandle(data->stopEvent);
+	FAudio_free(data);
 	if (kernelbase)
 	{
 		my_SetThreadDescription = NULL;
