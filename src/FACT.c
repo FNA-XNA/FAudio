@@ -2759,8 +2759,16 @@ uint32_t FACTCue_GetProperties(
 			FAudio_assert(track->activeWave.wave);
 			FACTWave_GetProperties(track->activeWave.wave, &waveProps);
 
-			track_props->duration = (waveProps.properties.durationInSamples * 1000)
-				/ waveProps.properties.format.nSamplesPerSec;
+			if (waveProps.properties.format.nSamplesPerSec == 0)
+			{
+				/* FIXME: I think this happens with WMA waves? -flibit */
+				track_props->duration = 0;
+			}
+			else
+			{
+				track_props->duration = (waveProps.properties.durationInSamples * 1000)
+					/ waveProps.properties.format.nSamplesPerSec;
+			}
 			track_props->numChannels = waveProps.properties.format.nChannels;
 			if (track->waveEvt->wave.isComplex)
 			{
